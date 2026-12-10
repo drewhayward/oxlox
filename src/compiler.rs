@@ -3,7 +3,7 @@ use std::{u16, u8};
 use nonempty::NonEmpty;
 
 use crate::heap::Gc;
-use crate::object::{Function, HeapObject};
+use crate::object::Function;
 use crate::scanner::Scanner;
 use crate::vm::{Chunk, OpCode, Value};
 use crate::{
@@ -323,7 +323,7 @@ impl<'vm> Compiler<'vm> {
     }
 
     // Making the compiler eat itself on compilation. If you want more you can create more.
-    fn compile(mut self) -> Result<Gc<HeapObject>, CompilationReport> {
+    fn compile(mut self) -> Result<Gc<Function>, CompilationReport> {
         let mut errors: Vec<CompilationError> = Vec::new();
         let mut total_consumed = self.parser.total_consumed;
         while !self.parser.match_token(TokenType::Eof) {
@@ -359,11 +359,11 @@ impl<'vm> Compiler<'vm> {
             ..
         } = self.functions;
 
-        let script_obj = self.heap.allocate(HeapObject::Fn(Function {
+        let script_obj = self.heap.allocate(Function {
             arity: 0,
             chunk: script_compiler.chunk,
             name: "<script>".to_string(),
-        }));
+        });
 
         Ok(script_obj)
     }
@@ -468,12 +468,12 @@ impl<'vm> Compiler<'vm> {
 
         let function_compiler = self.functions.pop().expect("should have function to pop");
 
-        let obj = self.heap.allocate(HeapObject::Fn(Function {
+        let obj = self.heap.allocate(Function {
             arity,
             chunk: function_compiler.chunk,
             name: func_name,
-        }));
-        self.emit_constant(Value::Object(obj));
+        });
+        self.emit_constant(Value::Function(obj));
 
         // Register FuncComplier into local/globals
         match func_name_index {
@@ -778,8 +778,8 @@ impl<'vm> Compiler<'vm> {
             ..
         } = self.parser.previous_token()
         {
-            let heap_ref = self.heap.allocate(HeapObject::String(literal.clone()));
-            self.emit_constant(vm::Value::Object(heap_ref));
+            let heap_ref = self.heap.allocate(literal.clone());
+            self.emit_constant(vm::Value::String(heap_ref));
 
             Ok(())
         } else {
@@ -935,8 +935,8 @@ impl<'vm> Compiler<'vm> {
     /* Helper functions */
 
     fn make_identifier_constant(&mut self, name: String) -> u8 {
-        let heap_ref = self.heap.allocate(HeapObject::String(name.clone()));
-        let lox_value = vm::Value::Object(heap_ref);
+        let heap_ref = self.heap.allocate(name.clone());
+        let lox_value = vm::Value::String(heap_ref);
 
         let chunk = self.current_chunk();
         let name_index = chunk.add_constant(lox_value);
@@ -1011,7 +1011,7 @@ impl<'vm> Compiler<'vm> {
     }
 }
 
-pub fn compile(source: String, heap: &mut GcHeap) -> Result<Gc<HeapObject>, CompilationReport> {
+pub fn compile(source: String, heap: &mut GcHeap) -> Result<Gc<Function>, CompilationReport> {
     // In the book, he uses global C pointers which are accessible by all the functions. Here we'll
     // just need to keep those structs in scope in the compile function
     let scanner = Scanner::new(&source);
@@ -1028,10 +1028,7 @@ mod test {
     fn it_emits_a_script_function() {
         let mut heap = GcHeap::new();
         let script = compile("".to_string(), &mut heap).expect("Empty script should compile");
-        let script_object = script.borrow();
-        let HeapObject::Fn(function) = &*script_object else {
-            panic!("Compiler should return a function object");
-        };
+        let function = script.borrow();
 
         assert_eq!(function.arity, 0);
         assert_eq!(function.name, "<script>");

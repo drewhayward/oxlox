@@ -1,4 +1,4 @@
-use oxlox::{self, compiler::compile, object::HeapObject};
+use oxlox::{self, compiler::compile};
 use std::{fs, io::Read};
 
 fn help() {
@@ -23,10 +23,7 @@ fn run(args: Vec<String>) {
     let script = compile(source, &mut vm.heap).expect("Script should compile");
 
     {
-        let script_object = script.borrow();
-        let HeapObject::Fn(function) = &*script_object else {
-            unreachable!("Compiler should return a function object");
-        };
+        let function = script.borrow();
         function.chunk.disassemble(&function.name);
     }
 

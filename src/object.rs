@@ -1,18 +1,17 @@
-use crate::vm::{Chunk, RuntimeError, Value};
+use crate::{heap::Gc, vm::{Chunk, RuntimeError, Value}};
 
-/// Lox heap-allocated object value
-#[derive(Debug, PartialEq)]
-pub enum HeapObject {
-    String(String),
-    Fn(Function),
-    Native(NativeFunction),
+
+#[derive(Debug)]
+pub struct Closure {
+    pub func: Gc<Function>,
+    // TODO: Upvalues
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Function {
     pub arity: i16,
     pub chunk: Chunk,
-    // TODO: for now I'll just have Fn own its name
+    // TODO: for now I'll just have Fn own its name, make this a Gc eventually
     pub name: String,
 }
 

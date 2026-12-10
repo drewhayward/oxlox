@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, u16};
 
 use crate::heap::{Gc, GcHeap};
-use crate::object::{Function, HeapObject, NativeFn, NativeFunction};
+use crate::object::{Function, NativeFn, NativeFunction};
 
 #[derive(Debug)]
 pub struct VM {
@@ -31,15 +31,15 @@ impl VM {
 
     /// Binds a Rust function pointer as a callable global value.
     pub fn define_native(&mut self, name: &str, arity: u8, function: NativeFn) {
-        let native = self.heap.allocate(HeapObject::Native(NativeFunction {
+        let native = self.heap.allocate(NativeFunction {
             arity,
             name: name.to_string(),
             function,
-        }));
-        self.globals.insert(name.to_string(), Value::Object(native));
+        });
+        self.globals.insert(name.to_string(), Value::NativeFn(native));
     }
 
-    pub fn interpret(&mut self, function: Gc<HeapObject>) -> Result<Option<Value>, RuntimeError> {
+    pub fn interpret(&mut self, function: Gc<Function>) -> Result<Option<Value>, RuntimeError> {
         // Init the top level script callframe
         self.frames.push(Frame {
             function: function,
@@ -56,11 +56,10 @@ impl VM {
                 OpCode::Return => {
                     let frame_return = self.stack.pop().expect("Should have a value to pop.");
                     // Pop off the frame locals
-                    if let Some(frame) = self.frames.pop() { 
-                        // TODO fix case when returning from top-level script
-                        while self.stack.len() >= frame.stack_start {
-                            self.stack.pop();
-                        }
+                    if let Some(frame) = self.frames.pop() {
+                        // Ordinary calls keep the callee immediately before their locals.
+                        // The script has no callee slot and starts at zero.
+                        self.stack.truncate(frame.stack_start.saturating_sub(1));
                     }
                     if self.frames.is_empty() {
                         return Ok(Some(frame_return));
@@ -93,22 +92,10 @@ impl VM {
                         (Value::Number(lhs_value), Value::Number(rhs_value)) => {
                             self.stack.push(Value::Number(lhs_value + rhs_value))
                         }
-                        (Value::Object(lhs_rc), Value::Object(rhs_rc)) => {
-                            match (&*lhs_rc.borrow(), &*rhs_rc.borrow()) {
-                                (HeapObject::String(lhs_value), HeapObject::String(rhs_value)) => {
-                                    let new_value = self.heap.allocate(HeapObject::String(
-                                        lhs_value.clone() + rhs_value,
-                                    ));
-
-                                    self.stack.push(Value::Object(new_value))
-                                }
-                                _ => {
-                                    return Err(RuntimeError::TypeError(format!(
-                                        "Cannot add objects {:?} and {:?}",
-                                        lhs_rc, rhs_rc
-                                    )))
-                                }
-                            }
+                        (Value::String(lhs), Value::String(rhs)) => {
+                            let result = lhs.borrow().clone() + rhs.borrow().as_str();
+                            let string = self.heap.allocate(result);
+                            self.stack.push(Value::String(string));
                         }
                         _ => {
                             return Err(RuntimeError::TypeError(
@@ -248,22 +235,12 @@ impl VM {
                         .read_u8()
                         .expect("Expected index following constant op.");
                     let name_value = self.current_frame().read_constant(name_index);
-                    let name_obj = name_value
-                        .as_obj_type()
-                        .expect("Stack value should be an object");
+                    let name = name_value.borrow_string().expect("Global name should be a string");
                     let global_value = self
                         .stack
                         .pop()
                         .expect("Should have a value on the stack for global definition");
-
-                    match &*name_obj.borrow() {
-                        HeapObject::String(value) => {
-                            self.globals.insert(value.to_owned(), global_value);
-                        }
-                        _ => unreachable!(
-                            "Lox values should be defined with an index to a string constant."
-                        ),
-                    };
+                    self.globals.insert(name.to_string(), global_value);
                 }
                 OpCode::GetGlobal => {
                     let name_index = self
@@ -358,13 +335,10 @@ impl VM {
             .len()
             .checked_sub(arg_count + 1)
             .expect("Call requires a callable followed by its arguments");
-        let Value::Object(object) = self.stack[callee_index].clone() else {
-            return Err(RuntimeError::TypeError("Can only call functions.".to_string()));
-        };
-        let callable = object.borrow();
-        let expected = match &*callable {
-            HeapObject::Fn(function) => function.arity as usize,
-            HeapObject::Native(native) => native.arity as usize,
+        let callee = self.stack[callee_index].clone();
+        let expected = match &callee {
+            Value::Function(function) => function.borrow().arity as usize,
+            Value::NativeFn(native) => native.borrow().arity as usize,
             _ => return Err(RuntimeError::TypeError("Can only call functions.".to_string())),
         };
         if arg_count != expected {
@@ -373,15 +347,12 @@ impl VM {
             )));
         }
 
-        match &*callable {
-            HeapObject::Fn(_) => {
-                self.frames.push(
-                    Frame::try_new(object.clone(), callee_index + 1)
-                        .expect("Callable was validated as a Lox function"),
-                );
+        match callee {
+            Value::Function(function) => {
+                self.frames.push(Frame::new(function, callee_index + 1));
             }
-            HeapObject::Native(native) => {
-                let result = (native.function)(&self.stack[callee_index + 1..])?;
+            Value::NativeFn(native) => {
+                let result = (native.borrow().function)(&self.stack[callee_index + 1..])?;
                 self.stack.truncate(callee_index);
                 self.stack.push(result);
             }
@@ -404,7 +375,9 @@ pub enum Value {
     Nil,
     Number(f64),
     Bool(bool),
-    Object(Gc<HeapObject>),
+    String(Gc<String>),
+    Function(Gc<Function>),
+    NativeFn(Gc<NativeFunction>),
 }
 
 impl Value {
@@ -415,24 +388,11 @@ impl Value {
         }
     }
 
-    fn as_obj_type(&self) -> Option<&Gc<HeapObject>> {
-        if let Value::Object(gc) = self {
-            Some(&gc)
-        } else {
-            None
-        }
-    }
-
     fn borrow_string(&self) -> Option<Ref<'_, str>> {
-        let Value::Object(object) = self else {
-            return None;
-        };
-
-        Ref::filter_map(object.borrow(), |obj| match obj {
-            HeapObject::String(s) => Some(s.as_str()),
+        match self {
+            Value::String(string) => Some(Ref::map(string.borrow(), |s| s.as_str())),
             _ => None,
-        })
-        .ok()
+        }
     }
 }
 
@@ -442,11 +402,12 @@ impl fmt::Display for Value {
             Value::Nil => write!(f, "nil"),
             Value::Number(number) => write!(f, "{}", number),
             Value::Bool(value) => write!(f, "{}", value),
-            Value::Object(object) => match &*object.borrow() {
-                HeapObject::String(value) => write!(f, "{}", value),
-                HeapObject::Fn(func) => write!(f, "{}<{}>", func.name, func.arity),
-                HeapObject::Native(_) => write!(f, "<native fn>"),
-            },
+            Value::String(string) => write!(f, "{}", string.borrow()),
+            Value::Function(function) => {
+                let function = function.borrow();
+                write!(f, "{}<{}>", function.name, function.arity)
+            }
+            Value::NativeFn(_) => write!(f, "<native fn>"),
         }
     }
 }
@@ -456,11 +417,9 @@ impl PartialEq for Value {
             (Self::Bool(lhs), Self::Bool(rhs)) => lhs == rhs,
             (Self::Nil, Self::Nil) => true,
             (Self::Number(lhs), Self::Number(rhs)) => lhs == rhs,
-            (Self::Object(lhs), Self::Object(rhs)) => match (&*lhs.borrow(), &*rhs.borrow()) {
-                (l, r) => l == r, // TODO: Bring back string interning
-                                  // If they are strings we can compare their pointers since all strings are interned
-                                  // (HeapObject::String(_), HeapObject::String(_)) => lhs.ptr_equal(rhs),
-            },
+            (Self::String(lhs), Self::String(rhs)) => *lhs.borrow() == *rhs.borrow(),
+            (Self::Function(lhs), Self::Function(rhs)) => *lhs.borrow() == *rhs.borrow(),
+            (Self::NativeFn(lhs), Self::NativeFn(rhs)) => *lhs.borrow() == *rhs.borrow(),
             // If Value types don't match then they aren't equal.
             _ => false,
         }
@@ -730,7 +689,7 @@ pub enum ErrorKind {
 /// Manages the ip for a single code chunk.
 #[derive(Debug)]
 pub struct Frame {
-    function: Gc<HeapObject>,
+    function: Gc<Function>,
     /// Code pointer into the function's [Chunk]. Always points to the next unread byte
     ip: usize,
     /// Index in the values stack where this function's locals start
@@ -738,19 +697,11 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn try_new(function: Gc<HeapObject>, slot_start: usize) -> Result<Frame, ()> {
-        // validate that heap ref points to a function once here so we can just unwrap in the
-        // helpers. Assumes refs don't change type
-        let is_func = matches!(*function.borrow(), HeapObject::Fn(_));
-
-        if is_func {
-            Ok(Self {
-                function,
-                ip: 0,
-                stack_start: slot_start,
-            })
-        } else {
-            Err(())
+    fn new(function: Gc<Function>, slot_start: usize) -> Frame {
+        Self {
+            function,
+            ip: 0,
+            stack_start: slot_start,
         }
     }
 
@@ -771,17 +722,11 @@ impl Frame {
     }
 
     fn borrow_function(&self) -> Ref<'_, Function> {
-        Ref::map(self.function.borrow(), |heap_func| match heap_func {
-            HeapObject::Fn(func) => func,
-            _ => panic!("Heap ref should point to Function by construction"),
-        })
+        self.function.borrow()
     }
 
     fn _borrow_function_mut(&self) -> RefMut<'_, Function> {
-        RefMut::map(self.function.borrow_mut(), |heap_func| match heap_func {
-            HeapObject::Fn(func) => func,
-            _ => panic!("Heap ref should point to Function by construction"),
-        })
+        self.function.borrow_mut()
     }
 
     fn read_constant(&self, index: u8) -> Value {
@@ -816,8 +761,8 @@ mod test {
         let mut chunk = Chunk::new();
         let lhs = chunk.add_constant(Value::Number(20.0));
         let rhs = chunk.add_constant(Value::Number(22.0));
-        let name = vm.heap.allocate(HeapObject::String("result".to_string()));
-        let name_index = chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("result".to_string());
+        let name_index = chunk.add_constant(Value::String(name));
 
         emit! {
             chunk;
@@ -829,11 +774,11 @@ mod test {
             Return;
         }
 
-        let function = vm.heap.allocate(HeapObject::Fn(Function {
+        let function = vm.heap.allocate(Function {
             arity: 0,
             chunk,
             name: "script".to_string(),
-        }));
+        });
 
         vm.interpret(function).expect("Top-level script should run");
 
@@ -851,17 +796,17 @@ mod test {
             Return;
         }
 
-        let callee = vm.heap.allocate(HeapObject::Fn(Function {
+        let callee = vm.heap.allocate(Function {
             arity: 0,
             chunk: callee_chunk,
             name: "twenty_two".to_string(),
-        }));
+        });
 
         let mut script_chunk = Chunk::new();
-        let callee_index = script_chunk.add_constant(Value::Object(callee));
+        let callee_index = script_chunk.add_constant(Value::Function(callee));
         let addend = script_chunk.add_constant(Value::Number(20.0));
-        let name = vm.heap.allocate(HeapObject::String("result".to_string()));
-        let name_index = script_chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("result".to_string());
+        let name_index = script_chunk.add_constant(Value::String(name));
 
         emit! {
             script_chunk;
@@ -874,11 +819,11 @@ mod test {
             Return;
         }
 
-        let script = vm.heap.allocate(HeapObject::Fn(Function {
+        let script = vm.heap.allocate(Function {
             arity: 0,
             chunk: script_chunk,
             name: "script".to_string(),
-        }));
+        });
 
         vm.interpret(script).expect("Nested call should run");
 
@@ -891,15 +836,15 @@ mod test {
         let mut callee_chunk = Chunk::new();
         // Slot zero is the first parameter, relative to this invocation's locals.
         emit! { callee_chunk; GetLocal(0); Return; }
-        let callee = vm.heap.allocate(HeapObject::Fn(Function {
+        let callee = vm.heap.allocate(Function {
             arity: 1,
             chunk: callee_chunk,
             name: "identity".to_string(),
-        }));
+        });
 
         let mut script_chunk = Chunk::new();
         let caller_local = script_chunk.add_constant(Value::Number(20.0));
-        let callee_index = script_chunk.add_constant(Value::Object(callee));
+        let callee_index = script_chunk.add_constant(Value::Function(callee));
         let argument = script_chunk.add_constant(Value::Number(22.0));
         emit! {
             script_chunk;
@@ -938,15 +883,15 @@ mod test {
             GetLocal(0);
             Return;
         }
-        let callee = vm.heap.allocate(HeapObject::Fn(Function {
+        let callee = vm.heap.allocate(Function {
             arity: 0,
             chunk: callee_chunk,
             name: "local_value".to_string(),
-        }));
+        });
 
         let mut script_chunk = Chunk::new();
         let caller_local = script_chunk.add_constant(Value::Number(20.0));
-        let callee_index = script_chunk.add_constant(Value::Object(callee));
+        let callee_index = script_chunk.add_constant(Value::Function(callee));
         emit! {
             script_chunk;
             Constant(caller_local);
@@ -992,8 +937,8 @@ mod test {
         vm.define_native("subtract", 2, native_subtract);
         let mut chunk = Chunk::new();
         let caller_value = chunk.add_constant(Value::Number(20.0));
-        let name = vm.heap.allocate(HeapObject::String("subtract".to_string()));
-        let name_index = chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("subtract".to_string());
+        let name_index = chunk.add_constant(Value::String(name));
         let lhs = chunk.add_constant(Value::Number(50.0));
         let rhs = chunk.add_constant(Value::Number(28.0));
         emit! {
@@ -1017,18 +962,18 @@ mod test {
         let mut vm = VM::new();
         vm.define_native("answer", 0, native_answer);
         let mut callee_chunk = Chunk::new();
-        let name = vm.heap.allocate(HeapObject::String("answer".to_string()));
-        let name_index = callee_chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("answer".to_string());
+        let name_index = callee_chunk.add_constant(Value::String(name));
         emit! { callee_chunk; GetGlobal(name_index); Call(0); Return; }
-        let callee = vm.heap.allocate(HeapObject::Fn(Function {
+        let callee = vm.heap.allocate(Function {
             arity: 0,
             chunk: callee_chunk,
             name: "wrapper".to_string(),
-        }));
+        });
 
         let mut chunk = Chunk::new();
         let caller_value = chunk.add_constant(Value::Number(20.0));
-        let callee_index = chunk.add_constant(Value::Object(callee));
+        let callee_index = chunk.add_constant(Value::Function(callee));
         emit! {
             chunk;
             Constant(caller_value);
@@ -1047,8 +992,8 @@ mod test {
     fn vm_registers_clock_as_a_callable_global() {
         let mut vm = VM::new();
         let mut chunk = Chunk::new();
-        let name = vm.heap.allocate(HeapObject::String("clock".to_string()));
-        let name_index = chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("clock".to_string());
+        let name_index = chunk.add_constant(Value::String(name));
         emit! { chunk; GetGlobal(name_index); Call(0); Return; }
 
         let Some(Value::Number(seconds)) = run_chunk(&mut vm, chunk).unwrap() else {
@@ -1099,13 +1044,13 @@ mod test {
         let mut vm = VM::new();
         let mut callee_chunk = Chunk::new();
         emit! { callee_chunk; Nil; Return; }
-        let callee = vm.heap.allocate(HeapObject::Fn(Function {
+        let callee = vm.heap.allocate(Function {
             arity: 1,
             chunk: callee_chunk,
             name: "requires_argument".to_string(),
-        }));
+        });
         let mut chunk = Chunk::new();
-        let callee_index = chunk.add_constant(Value::Object(callee));
+        let callee_index = chunk.add_constant(Value::Function(callee));
         emit! { chunk; Constant(callee_index); Call(0); Return; }
 
         assert!(matches!(
@@ -1135,7 +1080,7 @@ mod test {
             let mut vm = VM::new();
             let mut chunk = Chunk::new();
             let value = if is_string {
-                Value::Object(vm.heap.allocate(HeapObject::String("not callable".to_string())))
+                Value::String(vm.heap.allocate("not callable".to_string()))
             } else {
                 Value::Number(42.0)
             };
@@ -1164,11 +1109,11 @@ mod test {
     }
 
     fn run_chunk(vm: &mut VM, chunk: Chunk) -> Result<Option<Value>, RuntimeError> {
-        let function = vm.heap.allocate(HeapObject::Fn(Function {
+        let function = vm.heap.allocate(Function {
             arity: 0,
             chunk,
             name: "script".to_string(),
-        }));
+        });
         vm.interpret(function)
     }
 
@@ -1301,10 +1246,10 @@ mod test {
     fn vm_add_concatenates_strings() {
         let mut vm = VM::new();
         let mut chunk = Chunk::new();
-        let hello = vm.heap.allocate(HeapObject::String("hello, ".to_string()));
-        let world = vm.heap.allocate(HeapObject::String("world".to_string()));
-        let lhs = chunk.add_constant(Value::Object(hello));
-        let rhs = chunk.add_constant(Value::Object(world));
+        let hello = vm.heap.allocate("hello, ".to_string());
+        let world = vm.heap.allocate("world".to_string());
+        let lhs = chunk.add_constant(Value::String(hello));
+        let rhs = chunk.add_constant(Value::String(world));
         emit! { chunk; Constant(lhs); Constant(rhs); Add; Return; }
 
         let result = run_chunk(&mut vm, chunk).unwrap().unwrap();
@@ -1378,8 +1323,8 @@ mod test {
     fn vm_defines_updates_and_reads_a_global() {
         let mut vm = VM::new();
         let mut chunk = Chunk::new();
-        let name = vm.heap.allocate(HeapObject::String("answer".to_string()));
-        let name_index = chunk.add_constant(Value::Object(name));
+        let name = vm.heap.allocate("answer".to_string());
+        let name_index = chunk.add_constant(Value::String(name));
         let initial = chunk.add_constant(Value::Number(10.0));
         let replacement = chunk.add_constant(Value::Number(42.0));
         emit! {
@@ -1474,12 +1419,12 @@ mod test {
     }
 
     #[test]
-    fn vm_reports_a_chunk_without_return() {
+    fn vm_finishes_a_chunk_without_return_with_no_value() {
         let mut vm = VM::new();
 
         assert!(matches!(
             run_chunk(&mut vm, Chunk::new()),
-            Err(RuntimeError::NoReturn)
+            Ok(None)
         ));
     }
 

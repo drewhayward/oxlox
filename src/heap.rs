@@ -1,22 +1,23 @@
 use std::cell::RefCell;
+use std::fmt::Debug;
 use std::{
     cell::{Ref, RefMut},
-    collections::HashMap,
     ptr::NonNull,
 };
 
-use crate::object::HeapObject;
+/// Stub trait for now which will define what an entry needs to provide to the heap to allow
+/// collection, tracing etc.
+trait GcManaged {}
 
-/// A node in the linked-list of the [GcHeap]. Owns both the value in the entry and the next value
-/// in the linked-list
+/// A heap allocation owned by [GcHeap].
 ///
 /// See [GcHeap] for more information
 #[derive(Debug)]
 struct GcEntry<T> {
-    // TODO: Do we need this to not be owned?
-    next: Option<NonNull<GcEntry<T>>>,
     value: RefCell<T>,
 }
+
+impl<T> GcManaged for GcEntry<T> {}
 
 /// A handle to a heap allocation containing a value of type `T`.
 ///
@@ -57,39 +58,32 @@ impl<T> Clone for Gc<T> {
 ///
 /// Objects are allocated by [GcHeap::allocate] which returns a [Gc] smart pointer.
 /// Access is mediated via [Gc::borrow] and [Gc::borrow_mut] which return
-/// `Ref<HeapObject>`/`RefMut<HeapObject>` respectively.
-#[derive(Debug)]
+/// `Ref<T>`/`RefMut<T>` respectively.
 pub struct GcHeap {
-    /// Root to a linked list of garbage-collected values
-    root: Option<NonNull<GcEntry<HeapObject>>>,
+    /// Owns the allocations behind typed GC handles.
+    entries: Vec<Box<dyn GcManaged>>,
 
-    /// Table for string interning
-    _strings: HashMap<String, Gc<HeapObject>>,
+    // TODO: add back string interning
 }
 
 impl GcHeap {
     pub fn new() -> GcHeap {
         GcHeap {
-            root: None,
-            _strings: HashMap::new(),
+            entries: Vec::new(),
         }
     }
 
     /// Allocate an object on the heap and register it with the garbage collector.
-    pub fn allocate(&mut self, object: HeapObject) -> Gc<HeapObject> {
-        // Create new head of list
-        let new_entry = Box::new(GcEntry {
-            next: self.root.take(),
+    pub fn allocate<T: 'static>(&mut self, object: T) -> Gc<T> {
+        let mut entry = Box::new(GcEntry {
             value: RefCell::new(object),
         });
 
-        // SAFETY
-        // We can safely make an unchecked [NonNull] because Box won't give us a null pointer
-        self.root = unsafe { Some(NonNull::new_unchecked(Box::into_raw(new_entry))) };
-
         let gcref = Gc {
-            entry: self.root.unwrap(),
+            entry: NonNull::from_mut(entry.as_mut()),
         };
+
+        self.entries.push(entry);
 
         gcref
     }
@@ -97,19 +91,27 @@ impl GcHeap {
     // TODO: Implement mark & sweep
 }
 
-impl Drop for GcHeap {
-    fn drop(&mut self) {
-        let mut current = self.root;
-        while let Some(obj) = current {
-            // SAFETY
-            // This ptr was allocated by Box for type GcEntry and has not been freed by a GC
-            // collection. We are now transferring responsibility of dropping to this local Box
-            let mut entry = unsafe { Box::from_raw(NonNull::as_ptr(obj)) };
-
-            current = entry.next.take();
-        }
+impl Debug for GcHeap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcHeap")
+            .field("entry_count", &self.entries.len())
+            .finish_non_exhaustive()
     }
 }
+
+// impl Drop for GcHeap {
+//     fn drop(&mut self) {
+//         let mut current = self.root;
+//         while let Some(obj) = current {
+//             // SAFETY
+//             // This ptr was allocated by Box for type GcEntry and has not been freed by a GC
+//             // collection. We are now transferring responsibility of dropping to this local Box
+//             let mut entry = unsafe { Box::from_raw(NonNull::as_ptr(obj)) };
+//
+//             current = entry.next.take();
+//         }
+//     }
+// }
 
 #[cfg(test)]
 mod test {
@@ -119,22 +121,16 @@ mod test {
     fn shares_memory() {
         let mut heap = GcHeap::new();
 
-        let ref1: Gc<HeapObject> = heap.allocate(HeapObject::String("foo".to_string()));
+        let ref1: Gc<String> = heap.allocate("foo".to_string());
         let ref2 = ref1.clone();
 
         {
             let mut a = ref2.borrow_mut();
-            match *a {
-                HeapObject::String(ref mut s) => *s = "bar".to_string(),
-                _ => panic!("Expected a string"),
-            }
+            *a = "bar".to_string();
         }
 
         let b = ref1.borrow();
-        match *b {
-            HeapObject::String(ref s) => assert_eq!(*s, "bar".to_string()),
-            _ => panic!("Expected a string"),
-        }
+        assert_eq!(*b, "bar");
     }
 
     #[test]
@@ -142,7 +138,6 @@ mod test {
         struct Payload(i32);
 
         let mut entry = GcEntry {
-            next: None,
             value: RefCell::new(Payload(1)),
         };
         let handle: Gc<Payload> = Gc {
@@ -159,7 +154,7 @@ mod test {
     fn panics_on_double_mut() {
         let mut heap = GcHeap::new();
 
-        let obj1 = HeapObject::String("foo".to_string());
+        let obj1 = "foo".to_string();
 
         let ref1 = heap.allocate(obj1);
         let ref2 = ref1.clone();
