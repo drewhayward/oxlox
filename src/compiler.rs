@@ -5,7 +5,6 @@ use nonempty::NonEmpty;
 use crate::heap::Gc;
 use crate::object::{Function, HeapObject};
 use crate::scanner::Scanner;
-use crate::scanner::TokenType::RightParen;
 use crate::vm::{Chunk, OpCode, Value};
 use crate::{
     heap::GcHeap,
@@ -304,10 +303,6 @@ impl FuncComplier {
             chunk: vm::Chunk::new(),
             lexical_stack: LexicalStack::new(),
         }
-    }
-
-    fn into_heap_object(mut self, heap: &mut GcHeap) -> Gc<HeapObject> {
-        todo!()
     }
 }
 
@@ -1028,13 +1023,6 @@ pub fn compile(source: String, heap: &mut GcHeap) -> Result<Gc<HeapObject>, Comp
 #[cfg(test)]
 mod test {
     use super::*;
-
-    fn ttypes_to_tokens(ttypes: Vec<TokenType>) -> Vec<Token> {
-        ttypes
-            .into_iter()
-            .map(|ttype| Token { ttype, line: 1 })
-            .collect()
-    }
 
     #[test]
     fn it_emits_a_script_function() {

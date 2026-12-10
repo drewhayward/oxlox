@@ -770,14 +770,14 @@ impl Frame {
         ((big_byte as u16) << 8) + (little_byte as u16)
     }
 
-    fn borrow_function(&self) -> Ref<Function> {
+    fn borrow_function(&self) -> Ref<'_, Function> {
         Ref::map(self.function.borrow(), |heap_func| match heap_func {
             HeapObject::Fn(func) => func,
             _ => panic!("Heap ref should point to Function by construction"),
         })
     }
 
-    fn borrow_function_mut(&self) -> RefMut<Function> {
+    fn _borrow_function_mut(&self) -> RefMut<'_, Function> {
         RefMut::map(self.function.borrow_mut(), |heap_func| match heap_func {
             HeapObject::Fn(func) => func,
             _ => panic!("Heap ref should point to Function by construction"),

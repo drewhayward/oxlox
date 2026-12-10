@@ -64,14 +64,14 @@ pub struct GcHeap {
     root: Option<NonNull<GcEntry<HeapObject>>>,
 
     /// Table for string interning
-    strings: HashMap<String, Gc<HeapObject>>,
+    _strings: HashMap<String, Gc<HeapObject>>,
 }
 
 impl GcHeap {
     pub fn new() -> GcHeap {
         GcHeap {
             root: None,
-            strings: HashMap::new(),
+            _strings: HashMap::new(),
         }
     }
 
